@@ -4,12 +4,16 @@
  #include <string.h>
  #include <assert.h>
 
+
+#define TF_OK 0
+#define TF_ERR 1
+
 #define TFOBJ_TYPE_INT 0
 #define TFOBJ_TYPE_STR 1
 #define TFOBJ_TYPE_BOOL 2
 #define TFOBJ_TYPE_LIST 3
 #define TFOBJ_TYPE_SYMBOL 4
-
+#define TFOBJ_TYPE_ALL 255 // used by listPopType and other functions
 typedef struct tfobj{
     int type; // TFOBJ_TYPE_*
     int refcount;
@@ -30,12 +34,13 @@ typedef struct tfobj{
 
 } tfobj;
 
-struct tfctx;
+
 
 /* FUNCTION TABLE ENTRY. */
+struct tfctx;
 typedef struct FunctionTableEntry{
     tfobj *name;
-    void (*callback) (tfctx *ctx, tfobj *name);
+    int (*callback) (struct tfctx *ctx, char *name);
     tfobj *user_list;
 } tfprocentry;
 
@@ -61,6 +66,12 @@ typedef struct tfparser{
 /* ================ Function Prototypes ================*/
 void retain(tfobj *o);
 void release(tfobj *o);
+
+int ctxCheckStackMinLen(tfctx *ctx, size_t min);
+tfobj *ctxStackPop(tfctx *ctx, int type);
+void ctxStackPush(tfctx *ctx, tfobj *obj);
+void registerCFunction(tfctx *ctx, char *name,
+    int(*callback)(tfctx *ctx, char *name));
 
 /* ================ Allocations Wrappers ================*/
 
@@ -184,6 +195,26 @@ void listPush(tfobj *l, tfobj *ele){
     l->list.len++;
 }
 
+
+tfobj *listPopType(tfctx *ctx, int type){
+    if(ctx->stack->list.len == 0) return NULL;
+    tfobj *to_pop = ctx->stack->list.ele[ctx->stack->list.len-1];
+    if(ctx->stack->list.ele[ctx->stack->list.len-1]->type != type) return NULL;
+    if (type != TFOBJ_TYPE_ALL && to_pop->type !=type) return NULL;
+
+    ctx->stack->list.len--;
+    if(ctx->stack->list.len == 0){
+        free(ctx->stack->list.ele);
+        ctx->stack->list.ele = NULL;
+    }else{
+        ctx->stack->list.ele = xrealloc(ctx->stack->list.ele, sizeof(tfobj*)*(ctx->stack->list.len));
+    }
+    return to_pop;
+}
+
+tfobj *listPop(tfctx *ctx){
+    return listPopType(ctx, TFOBJ_TYPE_ALL);
+}
 /* ============= Turn program into toy forth list ============= */
 void parseSpaces(tfparser *parser){
     while(isspace(parser->p[0])) parser->p++;
@@ -221,7 +252,7 @@ tfobj *parseSymbol(tfparser *parser){
     while(parser->p[0] && is_symbol_char(parser->p[0])) parser->p++;
 
     int numlen = parser->p - start;
-    char *buf = xmalloc(numlen);
+    char *buf = xmalloc(numlen+1);
     memcpy(buf, start, numlen);
     buf[numlen] = '\0';
 
@@ -268,19 +299,26 @@ tfobj *compile(char *prg){
 }
 
 /* ================ Basic standard library ================*/
-void basicMathFunctions(tfctx *ctx, tfobj *name){
-    ctxCheckStackMinLen(ctx, 2);
+int basicMathFunctions(tfctx *ctx, char *name){
+    if (ctxCheckStackMinLen(ctx, 2)) return TF_ERR;
     tfobj *b = ctxStackPop(ctx,TFOBJ_TYPE_INT);
+    if ( b == NULL) return TF_ERR;
     tfobj *a = ctxStackPop(ctx,TFOBJ_TYPE_INT);
-    if (a == NULL || b == NULL) return;
-    int result;
-    switch (name->str.ptr[0]){
+    if (a == NULL){
+        ctxStackPush(ctx, a);
+        return TF_ERR;
+    }
+    int result = 0;
+    switch (name[0]){
         case '+' : result = a->i + b->i; break;
         case '-' : result = a->i - b->i; break;
         case '*' : result = a->i * b->i; break;
     }
+    release(a);
+    release(b);
   
     ctxStackPush(ctx, createIntObject(result));
+    return TF_OK;
 }
 
 
@@ -291,7 +329,7 @@ tfctx *createContext(void){
     ctx->functable.func = NULL;
     ctx->functable.func_count = 0;
 
-    registerFunction(ctx, "+", basicMathFunctions);
+    registerCFunction(ctx, "+", basicMathFunctions);
     return ctx;
 }
 
@@ -303,6 +341,27 @@ tfprocentry *getFunctionByName(tfctx *ctx, tfobj *name){
     }
     return NULL;
 }
+
+int ctxCheckStackMinLen(tfctx *ctx, size_t min){
+    return (ctx->stack->list.len < min)? TF_ERR:TF_OK;
+}
+
+tfobj *ctxStackPop(tfctx *ctx, int type){
+    return listPopType(ctx, type);
+}
+
+void ctxStackPush(tfctx *ctx, tfobj *obj){
+    listPush(ctx->stack, obj);
+}
+
+
+
+
+
+
+
+
+
 /* Push a new function entry in the context. It's up to the caller
 to set either the C callback or the list representing the user
 defined function.*/
@@ -322,7 +381,7 @@ tfprocentry *registerFunction(tfctx *ctx, tfobj *name){
 /* Register a new function with the given name in the function table
 of the context. The function can't fail since if a function with the 
 same name already exist, it gets replaced by the new one.*/
-void registerCFunction(tfctx *ctx, char *name, void(*callback) (tfctx *ctx, tfobj *name)){
+void registerCFunction(tfctx *ctx, char *name, int(*callback) (tfctx *ctx, char *name)){
     tfprocentry *fe;
     tfobj *oname = createStringObject(name, strlen(name));
     fe = getFunctionByName(ctx, oname);
@@ -347,25 +406,35 @@ void registerCFunction(tfctx *ctx, char *name, void(*callback) (tfctx *ctx, tfob
 */
 int callSymbol(tfctx *ctx, tfobj *word){
     tfprocentry *proc_entry = getFunctionByName(ctx,word);
-    if(proc_entry==NULL) return 1;
-    return 0;
+    if(proc_entry==NULL) return TF_ERR;
+    if(proc_entry->user_list){
+        // TODO
+        return TF_ERR;
+    }else{
+        return proc_entry->callback(ctx, proc_entry->name->str.ptr);
+    }
+
 }
 
 /* Execute the Toy Forth program stored into the list 'prg'. */
-void exec(tfctx *ctx, tfobj *prg){
+int exec(tfctx *ctx, tfobj *prg){
     assert(prg->type == TFOBJ_TYPE_LIST);
     for(size_t i = 0; i < prg->list.len; i++){
         tfobj *word = prg->list.ele[i];
         switch(word->type){
             case TFOBJ_TYPE_SYMBOL:
-                callSymbol(ctx, word);
+                if(callSymbol(ctx, word) == TF_ERR) {
+                    printf("ERROR\n");
+                    return TF_ERR;
+                }
                 break;
             default:
-                listPush(ctx->stack, word);
+                ctxStackPush(ctx, word);
                 retain(word);
                 break;
         }
     }
+    return TF_OK;
 }
 
 
@@ -405,8 +474,9 @@ void print_object(tfobj *o){
 /* ================ Main ================*/
 
 int main (int argc, char **argv ){
-    if (argc !=2){
-        fprintf(stderr, "Usage: %s\n", argv[0]);
+   if (argc != 2) {
+    fprintf(stderr, "Usage: %s file\n", argv[0]);
+    return 1;
     }
 
     
@@ -420,7 +490,8 @@ int main (int argc, char **argv ){
     printf("Source file size: %ld\n", file_size);
     char *prgtext = xmalloc(file_size+1);
     fseek(fp, 0, SEEK_SET);
-    fread(prgtext, file_size,1,fp);
+    size_t l = fread(prgtext, 1, file_size, fp);
+    printf("Letto: %ld\n", l);
     prgtext[file_size]=0;
     fclose(fp);
     
